@@ -19,7 +19,6 @@
 static const CLSID CLSID_SevenZipCommand = 
     { 0x7b8933a1, 0x1372, 0x4bd1, { 0x9f, 0x25, 0x8b, 0x27, 0x35, 0x7f, 0x7e, 0x64 } };
 
-// 7-Zip internal ContextMenuFlags bitmask
 namespace N7zFlags {
     const UINT32 kExtract     = 1 << 0;  // Extract files...
     const UINT32 kExtractHere = 1 << 1;  // Extract Here
@@ -78,39 +77,60 @@ DWORD ReadInstalledHashMask() {
     return mask;
 }
 
-// Extracts base name dynamically: item name for 1 item, parent directory name for multiple items
+// Safely generates base names, handling drive roots (D:\) and illegal characters
+std::wstring GetSafeBaseName(const std::wstring& firstItemPath, bool multipleItems) {
+    if (!multipleItems) {
+        LPCWSTR fileName = PathFindFileNameW(firstItemPath.c_str());
+        WCHAR bName[MAX_PATH] = { 0 };
+        wcscpy_s(bName, fileName);
+        PathRemoveExtensionW(bName);
+        return (bName[0] != L'\0') ? bName : L"archive";
+    }
+
+    WCHAR parentDir[MAX_PATH] = { 0 };
+    wcscpy_s(parentDir, firstItemPath.c_str());
+    PathRemoveFileSpecW(parentDir);
+
+    // If items are at drive root (e.g. D:\), use the drive letter (e.g. "D")
+    if (PathIsRootW(parentDir)) {
+        if (iswalpha(parentDir[0])) {
+            return std::wstring(1, parentDir[0]);
+        }
+        return L"archive";
+    }
+
+    LPCWSTR folderName = PathFindFileNameW(parentDir);
+    if (folderName && folderName[0] != L'\0') {
+        std::wstring cleanName = folderName;
+        // Strip illegal filename characters (: \ / * ? " < > |)
+        cleanName.erase(std::remove_if(cleanName.begin(), cleanName.end(), [](wchar_t c) {
+            return wcschr(L":\\/*?\"<>|", c) != nullptr;
+        }), cleanName.end());
+
+        if (!cleanName.empty()) return cleanName;
+    }
+
+    return L"archive";
+}
+
 std::wstring GetBaseNameFromItems(IShellItemArray* psiItemArray) {
-    if (!psiItemArray) return L"";
+    if (!psiItemArray) return L"archive";
     DWORD count = 0;
-    if (FAILED(psiItemArray->GetCount(&count)) || count == 0) return L"";
+    if (FAILED(psiItemArray->GetCount(&count)) || count == 0) return L"archive";
     
     IShellItem* item = nullptr;
-    if (FAILED(psiItemArray->GetItemAt(0, &item))) return L"";
+    if (FAILED(psiItemArray->GetItemAt(0, &item))) return L"archive";
     PWSTR rawPath = nullptr;
     if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &rawPath))) {
         item->Release();
-        return L"";
+        return L"archive";
     }
 
-    std::wstring result;
-    if (count == 1) {
-        LPCWSTR fileName = PathFindFileNameW(rawPath);
-        WCHAR baseName[MAX_PATH] = { 0 };
-        wcscpy_s(baseName, fileName);
-        PathRemoveExtensionW(baseName);
-        result = baseName;
-    } else {
-        // Multiple items: use the parent directory's folder name
-        WCHAR parentDir[MAX_PATH] = { 0 };
-        wcscpy_s(parentDir, rawPath);
-        PathRemoveFileSpecW(parentDir);
-        LPCWSTR folderName = PathFindFileNameW(parentDir);
-        result = (folderName && folderName[0] != L'\0') ? folderName : L"archive";
-    }
-
+    std::wstring path = rawPath;
     CoTaskMemFree(rawPath);
     item->Release();
-    return result;
+
+    return GetSafeBaseName(path, count > 1);
 }
 
 // Separator command
@@ -131,7 +151,7 @@ public:
     IFACEMETHODIMP GetTitle(IShellItemArray*, PWSTR* ppszName) override { if (ppszName) *ppszName = nullptr; return S_OK; }
     IFACEMETHODIMP GetIcon(IShellItemArray*, PWSTR* ppszIcon) override { if (ppszIcon) *ppszIcon = nullptr; return E_NOTIMPL; }
     IFACEMETHODIMP GetToolTip(IShellItemArray*, PWSTR* ppszInfo) override { if (ppszInfo) *ppszInfo = nullptr; return E_NOTIMPL; }
-    IFACEMETHODIMP GetCanonicalName(GUID* pguid) override { if (pguid) *pguid = GUID_NULL; return S_OK; }
+    IFACEMETHODIMP GetCanonicalName(GUID* pguid) override { if (!pguid) return E_POINTER; *pguid = GUID_NULL; return S_OK; }
     IFACEMETHODIMP GetState(IShellItemArray*, BOOL, EXPCMDSTATE* pCmdState) override { if (!pCmdState) return E_POINTER; *pCmdState = ECS_ENABLED; return S_OK; }
     IFACEMETHODIMP GetFlags(EXPCMDFLAGS* pFlags) override { if (!pFlags) return E_POINTER; *pFlags = ECF_ISSEPARATOR; return S_OK; }
     IFACEMETHODIMP EnumSubCommands(IEnumExplorerCommand** ppEnum) override { if (ppEnum) *ppEnum = nullptr; return E_NOTIMPL; }
@@ -190,7 +210,7 @@ public:
     }
 
     IFACEMETHODIMP GetToolTip(IShellItemArray*, PWSTR* ppszInfo) override { if (ppszInfo) *ppszInfo = nullptr; return E_NOTIMPL; }
-    IFACEMETHODIMP GetCanonicalName(GUID* pguid) override { if (pguid) *pguid = GUID_NULL; return S_OK; }
+    IFACEMETHODIMP GetCanonicalName(GUID* pguid) override { if (!pguid) return E_POINTER; *pguid = GUID_NULL; return S_OK; }
     IFACEMETHODIMP GetState(IShellItemArray*, BOOL, EXPCMDSTATE* pCmdState) override {
         if (!pCmdState) return E_POINTER;
         *pCmdState = m_state;
@@ -206,7 +226,6 @@ public:
         psiItemArray->GetCount(&count);
         if (count == 0) return S_OK;
 
-        // Collect ALL selected file paths
         std::vector<std::wstring> allPaths;
         for (DWORD i = 0; i < count; ++i) {
             IShellItem* item = nullptr;
@@ -225,17 +244,7 @@ public:
         wcscpy_s(parentDir, allPaths[0].c_str());
         PathRemoveFileSpecW(parentDir);
 
-        std::wstring baseName;
-        if (allPaths.size() == 1) {
-            LPCWSTR fileName = PathFindFileNameW(allPaths[0].c_str());
-            WCHAR bName[MAX_PATH] = { 0 };
-            wcscpy_s(bName, fileName);
-            PathRemoveExtensionW(bName);
-            baseName = bName;
-        } else {
-            LPCWSTR folderName = PathFindFileNameW(parentDir);
-            baseName = (folderName && folderName[0] != L'\0') ? folderName : L"archive";
-        }
+        std::wstring baseName = GetSafeBaseName(allPaths[0], allPaths.size() > 1);
 
         std::wstring fmExe = Get7ZipPath(L"7zFM.exe");
         std::wstring guiExe = Get7ZipPath(L"7zG.exe");
@@ -281,7 +290,7 @@ public:
         }
 
         std::wstring tempFilePath;
-        // If hundreds of files are selected, use a temporary UTF-8 @listfile to prevent command-line overflow
+        // Large selection safeguard
         if (allTargets.length() > 28000) {
             WCHAR tempDir[MAX_PATH];
             GetTempPathW(MAX_PATH, tempDir);
@@ -311,15 +320,21 @@ public:
         std::wstring exe = guiExe;
         std::wstring args;
 
+        WCHAR out7z[MAX_PATH] = { 0 };
+        PathCombineW(out7z, parentDir, (baseName + L".7z").c_str());
+
+        WCHAR outZip[MAX_PATH] = { 0 };
+        PathCombineW(outZip, parentDir, (baseName + L".zip").c_str());
+
         switch (m_action) {
         case ACTION_ADD_FILES:
             args = L"a -ad " + allTargets;
             break;
         case ACTION_ADD_7Z:
-            args = L"a -t7z \"" + std::wstring(parentDir) + L"\\" + baseName + L".7z\" " + allTargets;
+            args = L"a -t7z \"" + std::wstring(out7z) + L"\" " + allTargets;
             break;
         case ACTION_ADD_ZIP:
-            args = L"a -tzip \"" + std::wstring(parentDir) + L"\\" + baseName + L".zip\" " + allTargets;
+            args = L"a -tzip \"" + std::wstring(outZip) + L"\" " + allTargets;
             break;
         case ACTION_CRC:
             args = (m_extraParam == L"*") ? (L"h " + allTargets) : (L"h -scrc" + m_extraParam + L" " + allTargets);
